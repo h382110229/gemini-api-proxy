@@ -18,6 +18,10 @@ flowchart LR
     subgraph Cloudflare["Cloudflare Global Anycast Edge"]
         Worker["Gemini API Proxy Worker"]
         Shield{"Gateway Token<br/>Configured?"}
+    end
+
+    subgraph DO["Cloudflare Durable Object (locationHint: wnam)"]
+        ProxyDO["GeminiProxyDO<br/>(US West Egress)"]
         Timeout["Timeout Controller<br/>(60s, SSE Exempted)"]
     end
     
@@ -26,10 +30,11 @@ flowchart LR
     Client -->|"Request with API Key<br/>(Header / Query)"| Worker
     Worker --> Shield
     Shield -->|"Token Mismatch"| Forbidden["403 Forbidden"]
-    Shield -->|"Pass / No Token Set"| Timeout
+    Shield -->|"Pass / No Token Set"| ProxyDO
+    ProxyDO --> Timeout
     Timeout -->|"Direct Stream Pass-through<br/>(duplex: 'half')"| Upstream
-    Upstream -->|"SSE Stream / JSON<br/>(No Memory Buffering)"| Worker
-    Worker -->|"CORS + Clean Headers"| Client
+    Upstream -->|"SSE Stream / JSON<br/>(No Memory Buffering)"| ProxyDO
+    ProxyDO -->|"CORS + Clean Headers"| Client
 ```
 
 ### ⚡ Key Features
@@ -54,6 +59,10 @@ flowchart LR
 5. **Sanitized Error Handling & Timeout Protection**
    - 60-second proactive timeout circuit breaker for non-streaming requests (streaming requests automatically exempted).
    - Sanitized 502 Bad Gateway and 504 Gateway Timeout JSON payloads, stripping internal infrastructure topologies and stack traces.
+
+6. **US-Pinned Regional Egress (`GeminiProxyDO` / `wnam`)**
+   - Upstream `fetch` is executed inside a SQLite-backed Durable Object pinned with `locationHint: 'wnam'` (US West), ensuring outbound IPs always originate from a Google-supported region regardless of the client's Anycast PoP (avoiding `FAILED_PRECONDITION: User location is not supported for the API use`).
+   - `/health` exposes `colo` (edge PoP) and `routing` (`durable-object (wnam)`) for observability.
 
 ---
 
@@ -102,6 +111,22 @@ Configure your custom domain in `wrangler.jsonc`:
     {
       "pattern": "your-proxy.example.com",
       "custom_domain": true
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "PROXY_DO",
+        "class_name": "GeminiProxyDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "GeminiProxyDO"
+      ]
     }
   ],
   "observability": {
