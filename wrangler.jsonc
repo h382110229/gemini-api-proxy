@@ -9,8 +9,24 @@
   "workers_dev": false,
   "routes": [
     {
-      "pattern": "your-proxy.example.com",
+      "pattern": "gemini.cloudflareworker.hawkren.online",
       "custom_domain": true
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "PROXY_DO",
+        "class_name": "GeminiProxyDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "GeminiProxyDO"
+      ]
     }
   ],
   "observability": {

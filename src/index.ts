@@ -11,10 +11,17 @@
  * - Standardized desensitized 502/504 error responses
  */
 
+import { DurableObject } from 'cloudflare:workers';
+
 export interface Env {
   /** Optional gateway access token to prevent abuse */
   GATEWAY_TOKEN?: string;
+  /** Durable Object binding pinned to a compliant US region */
+  PROXY_DO: DurableObjectNamespace<GeminiProxyDO>;
 }
+
+const DO_LOCATION_HINT: DurableObjectLocationHint = 'wnam';
+const DO_INSTANCE_NAME = 'us-west-proxy';
 
 const UPSTREAM_ORIGIN = 'https://generativelanguage.googleapis.com';
 const UPSTREAM_HOST = 'generativelanguage.googleapis.com';
@@ -119,6 +126,7 @@ export default {
     if (url.pathname === '/health' || url.pathname === '/healthz') {
       const headers = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
       injectCorsHeaders(headers, request);
+      const cf = (request as Request & { cf?: { colo?: string } }).cf;
       return new Response(
         JSON.stringify(
           {
@@ -127,6 +135,8 @@ export default {
             timestamp: new Date().toISOString(),
             upstream: UPSTREAM_ORIGIN,
             gateway_shield: Boolean(env.GATEWAY_TOKEN),
+            colo: cf?.colo ?? null,
+            routing: `durable-object (${DO_LOCATION_HINT})`,
           },
           null,
           2
@@ -160,6 +170,7 @@ export default {
     }
 
     // 4. Gateway Token Shield Verification
+    let queryTokenStripped = false;
     if (env.GATEWAY_TOKEN && env.GATEWAY_TOKEN.trim().length > 0) {
       const headerToken = request.headers.get('x-gateway-token');
       const queryToken = url.searchParams.get('gateway_token');
@@ -177,10 +188,34 @@ export default {
       // Remove gateway_token from URL query before forwarding to upstream
       if (queryToken) {
         url.searchParams.delete('gateway_token');
+        queryTokenStripped = true;
       }
     }
 
-    // 5. Upstream URL & Streaming Detection
+    // 5. Route upstream request through US-pinned Durable Object
+    const forwardRequest = queryTokenStripped ? new Request(url.toString(), request) : request;
+    try {
+      const id = env.PROXY_DO.idFromName(DO_INSTANCE_NAME);
+      const stub = env.PROXY_DO.get(id, { locationHint: DO_LOCATION_HINT });
+      return await stub.fetch(forwardRequest);
+    } catch {
+      return makeJsonError(
+        502,
+        'UNAVAILABLE',
+        'Bad Gateway: Failed to reach regional proxy worker',
+        request
+      );
+    }
+  },
+};
+
+/**
+ * Regional Durable Object that executes upstream Gemini API fetches from a
+ * US West (wnam) Cloudflare datacenter so outbound IPs remain in a supported region.
+ */
+export class GeminiProxyDO extends DurableObject<Env> {
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
     const targetUrl = new URL(url.pathname + url.search, UPSTREAM_ORIGIN);
 
     const isStreaming =
@@ -188,7 +223,7 @@ export default {
       url.searchParams.get('alt') === 'sse' ||
       (request.headers.get('accept') || '').includes('text/event-stream');
 
-    // 6. Upstream Headers Sanitization
+    // Upstream Headers Sanitization
     const upstreamHeaders = new Headers();
     for (const [key, value] of request.headers.entries()) {
       const lowerKey = key.toLowerCase();
@@ -203,7 +238,7 @@ export default {
     }
     upstreamHeaders.set('Host', UPSTREAM_HOST);
 
-    // 7. Request Timeout Controller (Exempt for Streaming Requests)
+    // Request Timeout Controller (Exempt for Streaming Requests)
     const abortController = new AbortController();
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
 
@@ -233,7 +268,7 @@ export default {
         clearTimeout(timeoutId);
       }
 
-      // 8. Prepare Downstream Response Headers
+      // Prepare Downstream Response Headers
       const responseHeaders = new Headers(upstreamResponse.headers);
 
       // Strip unwanted upstream headers if any
@@ -242,7 +277,7 @@ export default {
       // Inject standard CORS headers
       injectCorsHeaders(responseHeaders, request);
 
-      // 9. SSE Streaming Headers Guarantee
+      // SSE Streaming Headers Guarantee
       const contentType = responseHeaders.get('content-type') || '';
       const isSseResponse = isStreaming || contentType.includes('text/event-stream');
 
@@ -253,7 +288,7 @@ export default {
         responseHeaders.set('X-Accel-Buffering', 'no');
       }
 
-      // 10. Direct Stream Pass-Through without buffering
+      // Direct Stream Pass-Through without buffering
       return new Response(upstreamResponse.body, {
         status: upstreamResponse.status,
         statusText: upstreamResponse.statusText,
@@ -278,5 +313,5 @@ export default {
 
       return makeJsonError(status, statusText, clientMessage, request);
     }
-  },
-};
+  }
+}
